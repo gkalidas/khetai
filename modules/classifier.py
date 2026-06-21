@@ -1,3 +1,17 @@
+"""
+ONNX disease classifier — primary diagnosis path.
+
+Runs a fine-tuned MobileNetV2 head exported as ONNX to classify crop disease
+from a photo. Faster and more accurate than the vision LLM fallback (PhotoModule).
+
+Model files live in models/<crop>.onnx (+ models/<crop>.onnx.data for weight shard).
+If the model file is absent, classify() returns available=False and main.py
+falls back to PhotoModule.
+
+Label order: alphabetical sort of training folder names (ImageFolder convention).
+See CROP_LABELS below — must stay in sync with train/fine_tune.py LABELS dict.
+"""
+
 import io
 from pathlib import Path
 
@@ -5,10 +19,10 @@ import numpy as np
 
 from .base import BaseModule, ModuleContext
 
-# Labels must match ImageFolder sorted folder order (alphabetical) in the training dataset.
-# Folder names in combined_7class → display names used here:
+# Labels must match ImageFolder sorted folder order (alphabetical) used during training.
+# Folder name in combined_7class dataset → display label shown to farmers:
 #   Alternaria        → Alternaria Fruit Spot
-#   Anthracnose       → Anthracnose          (includes Colletotrichum spp from Halabja)
+#   Anthracnose       → Anthracnose          (includes Colletotrichum spp from Halabja dataset)
 #   Bacterial_Blight  → Bacterial Blight
 #   Cercospora        → Cercospora Fruit Spot
 #   Ectomyelois       → Fruit Borer
@@ -16,52 +30,63 @@ from .base import BaseModule, ModuleContext
 #   Sunburn           → Sunburn
 CROP_LABELS: dict[str, list[str]] = {
     "pomegranate": [
-        "Alternaria Fruit Spot",   # Alternaria
-        "Anthracnose",             # Anthracnose
-        "Bacterial Blight",        # Bacterial_Blight
-        "Cercospora Fruit Spot",   # Cercospora
-        "Fruit Borer",             # Ectomyelois
-        "Healthy",                 # Healthy
-        "Sunburn",                 # Sunburn
+        "Alternaria Fruit Spot",
+        "Anthracnose",
+        "Bacterial Blight",
+        "Cercospora Fruit Spot",
+        "Fruit Borer",
+        "Healthy",
+        "Sunburn",
     ],
 }
 
-# ImageNet normalisation (matches the MobileNetV2 training)
+# ImageNet normalisation constants — must match the transforms used in fine_tune.py.
 _MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 _STD  = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
-# Uncertainty gates — either condition triggers an "unrecognised disease" warning.
-# Known diseases score 97-100% confidence; 0.65 is a conservative floor.
-# Normalised entropy > 0.5 means probability is too spread to trust the top class.
+# Uncertainty gates: either condition alone triggers an "unrecognised disease" warning.
+# Healthy known diseases score conf ≈ 0.97–1.00; 0.65 is a conservative safety floor.
+# Normalised entropy > 0.50 means probability mass is too spread to trust the top class.
 _CONF_THRESHOLD    = 0.65
-_ENTROPY_THRESHOLD = 0.50   # fraction of max entropy (0→certain, 1→uniform)
+_ENTROPY_THRESHOLD = 0.50   # fraction of maximum possible entropy (0 = certain, 1 = uniform)
 
 
 def _softmax(x: np.ndarray) -> np.ndarray:
+    """Numerically stable softmax — subtract max before exp to avoid overflow."""
     e = np.exp(x - x.max())
     return e / e.sum()
 
 
 def _norm_entropy(probs: np.ndarray) -> float:
+    """
+    Normalised Shannon entropy of a probability vector, in [0, 1].
+    0 = all probability on one class (certain).
+    1 = uniform distribution across all classes (maximally uncertain).
+    Used alongside confidence to detect out-of-distribution inputs.
+    """
     n   = len(probs)
     eps = 1e-9
     H   = -float(np.sum(probs * np.log(probs + eps)))
-    return H / np.log(n)   # normalise to [0, 1]
+    return H / np.log(n)
 
 
 class ClassifierModule(BaseModule):
     """
-    Runs a fine-tuned ONNX model (MobileNetV2 head) to classify crop disease.
-    Falls back gracefully if the model file doesn't exist yet.
+    Runs a fine-tuned ONNX model (MobileNetV2 head) to classify crop disease from a photo.
+    Sessions are lazy-loaded per crop and cached for the server lifetime.
+    Falls back gracefully (available=False) if the model file is missing.
     """
     name = "classifier"
 
     def __init__(self, model_dir: str = "models"):
-        self._model_dir  = Path(model_dir)
-        self._sessions:  dict[str, object] = {}   # crop → ort.InferenceSession
+        self._model_dir = Path(model_dir)
+        self._sessions: dict[str, object] = {}   # crop name → onnxruntime.InferenceSession
 
     def _load(self, crop: str):
-        """Lazy-load the ONNX session for a crop."""
+        """
+        Lazy-load and cache the ONNX InferenceSession for a crop.
+        Returns None (without raising) if the model file doesn't exist yet.
+        """
         if crop in self._sessions:
             return self._sessions[crop]
 
@@ -81,13 +106,25 @@ class ClassifierModule(BaseModule):
             return None
 
     def _preprocess(self, image_bytes: bytes) -> np.ndarray:
+        """
+        Decode image bytes → resize to 224×224 → normalise with ImageNet stats
+        → return a (1, 3, 224, 224) float32 array ready for ONNX inference.
+        """
         from PIL import Image
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((224, 224))
         arr = np.array(img, dtype=np.float32) / 255.0
         arr = (arr - _MEAN) / _STD
-        return arr.transpose(2, 0, 1)[np.newaxis]   # (1, 3, 224, 224)
+        return arr.transpose(2, 0, 1)[np.newaxis]   # HWC → CHW → add batch dim
 
     async def classify(self, image_bytes: bytes, crop: str) -> ModuleContext:
+        """
+        Run ONNX inference on the image and return a ModuleContext with the top
+        prediction, confidence, normalised entropy, and top-3 alternatives.
+
+        Uncertain flag is set when conf < _CONF_THRESHOLD OR entropy > _ENTROPY_THRESHOLD.
+        The inference prompt uses this flag to avoid giving a confident recommendation
+        on out-of-distribution inputs.
+        """
         session = self._load(crop)
         if session is None:
             return ModuleContext(
@@ -113,8 +150,8 @@ class ClassifierModule(BaseModule):
                 key=lambda x: -x[1],
             )[:3]
 
-            entropy     = _norm_entropy(probs)
-            uncertain   = conf < _CONF_THRESHOLD or entropy > _ENTROPY_THRESHOLD
+            entropy   = _norm_entropy(probs)
+            uncertain = conf < _CONF_THRESHOLD or entropy > _ENTROPY_THRESHOLD
 
             if uncertain:
                 summary = (
@@ -131,11 +168,11 @@ class ClassifierModule(BaseModule):
                 available=True,
                 summary=summary,
                 detail={
-                    "condition":   label,
-                    "confidence":  conf,
-                    "entropy":     round(entropy, 3),
-                    "uncertain":   uncertain,
-                    "top3":        top3,
+                    "condition":  label,
+                    "confidence": conf,
+                    "entropy":    round(entropy, 3),
+                    "uncertain":  uncertain,
+                    "top3":       top3,
                 },
             )
         except Exception as e:
@@ -144,8 +181,8 @@ class ClassifierModule(BaseModule):
                 summary=f"Classifier error: {e}",
             )
 
-    # satisfies abstract contract; real entry point is classify()
     async def get_context(self, crop: str, location: str, date: str) -> ModuleContext:
+        """Satisfies the BaseModule contract — real entry point is classify(image_bytes, crop)."""
         return ModuleContext(
             module_name=self.name, available=False,
             summary="Classifier: no image provided",

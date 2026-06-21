@@ -5,7 +5,7 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VENV_DIR="$REPO_DIR/venv"
+VENV_DIR="${HOME}/envs/evn_farming"
 PORT="${PORT:-5002}"
 
 # Load .env if present

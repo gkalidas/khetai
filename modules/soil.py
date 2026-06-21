@@ -1,9 +1,18 @@
+"""
+Soil properties module — fetches data from SoilGrids (ISRIC).
+
+Data source: SoilGrids REST API v2 (free, no API key, 250 m resolution, global).
+Properties fetched: pH, nitrogen, organic carbon, clay %, sand % — all at 0–30 cm depth.
+Values from SoilGrids are stored scaled (×10 or ×100); this module converts them
+to human-readable units before injecting into the advisory prompt.
+"""
+
 import httpx
 
 from core.geocode import resolve
 from .base import BaseModule, ModuleContext
 
-# SoilGrids properties we care about for crop health
+# SoilGrids property identifiers we request
 _PROPERTIES = ["phh2o", "nitrogen", "ocd", "clay", "sand"]
 _DEPTH      = "0-30cm"
 
@@ -16,6 +25,10 @@ class SoilModule(BaseModule):
     name = "soil"
 
     async def get_context(self, crop: str, location: str, date: str) -> ModuleContext:
+        """
+        Geocode the location, fetch SoilGrids data, return a ModuleContext.
+        Returns an unavailable context if location is empty, geocoding fails, or API is down.
+        """
         if not location:
             return ModuleContext(
                 module_name=self.name, available=False,
@@ -53,6 +66,11 @@ class SoilModule(BaseModule):
             )
 
     def _build_context(self, data: dict, name: str) -> ModuleContext:
+        """
+        Extract and unit-convert SoilGrids layer values into a ModuleContext.
+        SoilGrids stores values scaled: pH ×10, nitrogen ×100, organic carbon ×10.
+        Returns an unavailable context if no layer data came back.
+        """
         props  = data.get("properties", {}).get("layers", [])
         detail: dict[str, float] = {}
 
@@ -63,7 +81,6 @@ class SoilModule(BaseModule):
                 if d.get("label") == _DEPTH:
                     val = d.get("values", {}).get("mean")
                     if val is not None:
-                        # SoilGrids stores values ×10 for pH, ×100 for others
                         if prop_name == "phh2o":
                             detail["ph"] = round(val / 10, 1)
                         elif prop_name == "nitrogen":

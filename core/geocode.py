@@ -1,10 +1,21 @@
+"""
+Location geocoder backed by the Open-Meteo geocoding API (free, no key).
+
+Results are cached in-process for the lifetime of the server so the same
+location string is never looked up twice in one session.
+"""
+
 import httpx
 
+# In-process cache: location string (lower-cased) → (lat, lon, canonical_name)
 _cache: dict[str, tuple[float, float, str]] = {}
 
 
 async def resolve(location: str) -> tuple[float, float, str] | None:
-    """Return (lat, lon, canonical_name) for a location string, or None."""
+    """
+    Return (lat, lon, canonical_name) for a location string, or None if not found.
+    Results are cached in memory — subsequent calls for the same location are instant.
+    """
     if not location:
         return None
     key = location.lower().strip()

@@ -1,16 +1,26 @@
+"""
+Weather context module — fetches current conditions and 3-day forecast.
+
+Data source: Open-Meteo forecast API (free, no API key).
+Results are cached in the weather_cache table (DB) for 6 hours to avoid
+hammering the API on every analyse request from the same location.
+
+Flow: get_context() → resolve location → check cache → fetch API → cache → build context
+"""
+
 import json
-import sqlite3
 from datetime import datetime, timezone
 
 import httpx
 
-from config import DB_PATH
 from core.geocode import resolve
+from db.conn import get_db
 from .base import BaseModule, ModuleContext
 
 _CACHE_TTL_HOURS = 6
 
-# Open-Meteo WMO weather code → short description
+# Open-Meteo WMO weather interpretation codes → human-readable description.
+# Full list: https://open-meteo.com/en/docs#weathervariables
 _WMO = {
     0: "clear sky", 1: "mainly clear", 2: "partly cloudy", 3: "overcast",
     45: "fog", 48: "depositing rime fog",
@@ -23,44 +33,36 @@ _WMO = {
 
 
 class WeatherModule(BaseModule):
+    """
+    Provides current weather and 3-day forecast as a ModuleContext.
+    Table weather_cache is created by db.setup.init() at startup — no setup needed here.
+    """
     name = "weather"
 
-    def __init__(self):
-        self._ensure_table()
-
-    def _ensure_table(self):
-        con = sqlite3.connect(DB_PATH)
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS weather_cache (
-                location   TEXT PRIMARY KEY,
-                fetched_at TEXT NOT NULL,
-                data_json  TEXT NOT NULL
-            )
-        """)
-        con.commit()
-        con.close()
-
     def _get_cached(self, key: str) -> dict | None:
-        con = sqlite3.connect(DB_PATH)
-        row = con.execute(
-            "SELECT fetched_at, data_json FROM weather_cache WHERE location = ?", (key,)
-        ).fetchone()
-        con.close()
+        """Return cached weather data for a location key if still within TTL, else None."""
+        with get_db() as con:
+            row = con.execute(
+                "SELECT fetched_at, data_json FROM weather_cache WHERE location = ?", (key,)
+            ).fetchone()
         if not row:
             return None
         age_h = (datetime.now(timezone.utc) - datetime.fromisoformat(row[0])).total_seconds() / 3600
         return json.loads(row[1]) if age_h < _CACHE_TTL_HOURS else None
 
-    def _save_cache(self, key: str, data: dict):
-        con = sqlite3.connect(DB_PATH)
-        con.execute(
-            "INSERT OR REPLACE INTO weather_cache VALUES (?, ?, ?)",
-            (key, datetime.now(timezone.utc).isoformat(), json.dumps(data)),
-        )
-        con.commit()
-        con.close()
+    def _save_cache(self, key: str, data: dict) -> None:
+        """Upsert weather data into the cache table with the current UTC timestamp."""
+        with get_db() as con:
+            con.execute(
+                "INSERT OR REPLACE INTO weather_cache VALUES (?, ?, ?)",
+                (key, datetime.now(timezone.utc).isoformat(), json.dumps(data)),
+            )
 
     async def get_context(self, crop: str, location: str, date: str) -> ModuleContext:
+        """
+        Resolve the location, check cache, fetch from Open-Meteo if needed, return ModuleContext.
+        Returns an unavailable context if location is empty or geocoding fails.
+        """
         if not location:
             return ModuleContext(
                 module_name=self.name, available=False,
@@ -86,11 +88,11 @@ class WeatherModule(BaseModule):
                 r = await c.get(
                     "https://api.open-meteo.com/v1/forecast",
                     params={
-                        "latitude":  lat,
-                        "longitude": lon,
-                        "current":   "temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m,weather_code",
+                        "latitude":      lat,
+                        "longitude":     lon,
+                        "current":       "temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m,weather_code",
                         "forecast_days": 3,
-                        "daily":     "precipitation_sum,temperature_2m_max,temperature_2m_min",
+                        "daily":         "precipitation_sum,temperature_2m_max,temperature_2m_min",
                     },
                 )
                 r.raise_for_status()
@@ -106,6 +108,7 @@ class WeatherModule(BaseModule):
             )
 
     def _build_context(self, data: dict) -> ModuleContext:
+        """Format raw Open-Meteo JSON into a ModuleContext summary and detail dict."""
         c    = data.get("current", {})
         name = data.get("_resolved_name", "unknown")
         temp = c.get("temperature_2m", "?")
@@ -115,8 +118,8 @@ class WeatherModule(BaseModule):
         code = c.get("weather_code", 0)
         desc = _WMO.get(code, f"code {code}")
 
-        daily    = data.get("daily", {})
-        rain_3d  = sum(daily.get("precipitation_sum", [0, 0, 0])[:3])
+        daily   = data.get("daily", {})
+        rain_3d = sum(daily.get("precipitation_sum", [0, 0, 0])[:3])
 
         summary = (
             f"Weather at {name}: {desc}, {temp}°C, humidity {hum}%, "
